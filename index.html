@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Continuous Shift Tracker</title>
+    <link rel="manifest" href="manifest.json">
+    <style>
+        body { transition: background-color 0.6s ease; background-color: #2ecc71; font-family: sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; margin: 0; color: white; text-align: center; overflow: hidden; }
+        .amber { background-color: #f39c12 !important; }
+        #status { font-size: 2.2rem; font-weight: bold; margin-bottom: 10px; }
+        #sub-status { font-size: 1.1rem; opacity: 0.9; margin-bottom: 30px; height: 1.2em; }
+        #input-container { width: 100%; display: flex; flex-direction: column; align-items: center; }
+        input { padding: 18px; font-size: 1.4rem; border-radius: 12px; border: none; margin-bottom: 20px; width: 85%; max-width: 350px; text-align: center; color: #333; }
+        button { padding: 20px 50px; font-size: 1.3rem; border-radius: 50px; border: none; background: white; color: #2ecc71; font-weight: bold; }
+        #info { position: fixed; bottom: 15px; font-size: 0.75rem; opacity: 0.5; }
+    </style>
+</head>
+<body>
+
+    <div id="status">Welcome</div>
+    <div id="sub-status">Enter name to start shift tracking</div>
+
+    <div id="input-container">
+        <input type="text" id="userName" placeholder="Type Name Here..." autocomplete="off">
+        <button id="startBtn">Begin Shift</button>
+    </div>
+
+    <div id="info">Tracking active from Login to 08:00 AM</div>
+
+    <script>
+        const WEB_APP_URL = "https://script.google.com/macros/s/AKfycbwhx15idGy_3RerdkyqBAG3G55JGRf4nzh0kjm9O9Lso5b5WDC4jFXH0QDEVWiC6bEJFA/exec"; 
+        
+        let breadcrumbs = [];
+        let gpsWatchId = null;
+        let isProcessing = false;
+
+        // --- 1. THE CONTINUOUS TRACKER ---
+        // Starts the moment they click "Begin Shift"
+        function startGlobalTracking() {
+            if ("geolocation" in navigator) {
+                gpsWatchId = navigator.geolocation.watchPosition((pos) => {
+                    const now = new Date();
+                    const totalMins = (now.getHours() * 60) + now.getMinutes();
+                    
+                    // Only record points in the window (Until 8:00am)
+                    if (totalMins < 480) {
+                        // High-precision coordinates
+                        const pt = `${pos.coords.latitude.toFixed(6)},${pos.coords.longitude.toFixed(6)}`;
+                        
+                        // Check accuracy (only accept points under 20m error)
+                        if (pos.coords.accuracy < 20) {
+                            if (breadcrumbs[breadcrumbs.length - 1] !== pt) {
+                                breadcrumbs.push(pt);
+                                console.log("Recorded movement: " + pt);
+                            }
+                        }
+                    } else {
+                        // Automatically stop watching GPS after 8:00am
+                        stopTracking();
+                    }
+                }, null, { enableHighAccuracy: true, maximumAge: 0, timeout: 5000 });
+            }
+        }
+
+        function stopTracking() {
+            if (gpsWatchId) navigator.geolocation.clearWatch(gpsWatchId);
+            gpsWatchId = null;
+        }
+
+        // --- 2. SENDING DATA TO GOOGLE ---
+        async function syncToSheet(tagText, action) {
+            // This URL includes every coordinate gathered since they logged in
+            let mapLink = "N/A";
+            if (breadcrumbs.length > 0) {
+                mapLink = "https://www.google.com/maps/dir/" + breadcrumbs.join("/");
+            }
+
+            const payload = { 
+                tagText: tagText, 
+                name: document.getElementById('userName').value, 
+                action: action, 
+                location: mapLink,
+                timestamp: new Date().toISOString() 
+            };
+
+            fetch(WEB_APP_URL, { method: 'POST', mode: 'no-cors', body: JSON.stringify(payload) });
+        }
+
+        // --- 3. NFC SCANNER ---
+        async function startNFC() {
+            if ("NDEFReader" in window) {
+                const ndef = new NDEFReader();
+                await ndef.scan();
+                ndef.onreading = ({ message, serialNumber }) => {
+                    if (isProcessing) return;
+                    
+                    let chipText = "";
+                    const decoder = new TextDecoder();
+                    for (const record of message.records) {
+                        if (record.recordType === "text") chipText = decoder.decode(record.data);
+                    }
+                    const currentId = chipText || serialNumber;
+
+                    // Toggle colors and sync
+                    document.body.classList.toggle('amber');
+                    document.getElementById('status').innerText = "Logged: " + currentId;
+                    
+                    syncToSheet(currentId, "SCAN");
+
+                    isProcessing = true;
+                    setTimeout(() => isProcessing = false, 3000);
+                };
+            }
+        }
+
+        // --- 4. START BUTTON ---
+        document.getElementById('startBtn').onclick = async () => { 
+            const name = document.getElementById('userName').value.trim();
+            if(!name) return alert("Please enter your name.");
+            
+            document.getElementById('input-container').style.display = 'none';
+            document.getElementById('status').innerText = "Shift Active";
+            document.getElementById('sub-status').innerText = "Tracking path... scan NFC to log points.";
+            
+            startGlobalTracking(); // GPS STARTS HERE
+            
+            try { 
+                await startNFC(); 
+                if ('wakeLock' in navigator) await navigator.wakeLock.request('screen');
+            } catch (e) { alert("NFC Error: Use Chrome/Android"); }
+        };
+    </script>
+</body>
+</html>
