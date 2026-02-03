@@ -12,7 +12,7 @@
         #sub-status { font-size: 1.1rem; opacity: 0.9; margin-bottom: 30px; height: 1.2em; }
         #input-container { width: 100%; display: flex; flex-direction: column; align-items: center; }
         input { padding: 18px; font-size: 1.4rem; border-radius: 12px; border: none; margin-bottom: 20px; width: 85%; max-width: 350px; text-align: center; color: #333; }
-        button { padding: 20px 50px; font-size: 1.3rem; border-radius: 50px; border: none; background: white; color: #2ecc71; font-weight: bold; }
+        button { padding: 20px 50px; font-size: 1.3rem; cursor: pointer; border: none; border-radius: 50px; background: white; color: #2ecc71; font-weight: bold; }
         #info { position: fixed; bottom: 15px; font-size: 0.75rem; opacity: 0.5; }
     </style>
 </head>
@@ -26,59 +26,61 @@
         <button id="startBtn">Begin Shift</button>
     </div>
 
-    <div id="info">Tracking active from Login to 08:00 AM</div>
+    <div id="info">GPS Active from Login | Reset 08:00am</div>
 
     <script>
-        const WEB_APP_URL = "https://script.google.com/macros/s/AKfycbwhx15idGy_3RerdkyqBAG3G55JGRf4nzh0kjm9O9Lso5b5WDC4jFXH0QDEVWiC6bEJFA/exec"; 
+        const WEB_APP_URL = "https://script.google.com/macros/s/AKfycbw1zfywpTM4ALHBRuIgDRTX8X5uBfQbR4Y7yRgjTg9FGKgD8jU_tKIhdmHBvXYFr0G7/exec"; 
         
+        const body = document.body;
+        const statusDisplay = document.getElementById('status');
+        const subStatus = document.getElementById('sub-status');
+        const nameInput = document.getElementById('userName');
+        const inputContainer = document.getElementById('input-container');
+        
+        let activeTag = null; 
         let breadcrumbs = [];
         let gpsWatchId = null;
         let isProcessing = false;
 
-        // --- 1. THE CONTINUOUS TRACKER ---
-        // Starts the moment they click "Begin Shift"
+        // --- 1. CONTINUOUS GPS WATCH (High Precision) ---
         function startGlobalTracking() {
             if ("geolocation" in navigator) {
                 gpsWatchId = navigator.geolocation.watchPosition((pos) => {
                     const now = new Date();
                     const totalMins = (now.getHours() * 60) + now.getMinutes();
                     
-                    // Only record points in the window (Until 8:00am)
-                    if (totalMins < 480) {
-                        // High-precision coordinates
+                    // Tracking window: 02:45 (165 mins) to 08:00 (480 mins)
+                    if (totalMins >= 165 && totalMins < 480) {
                         const pt = `${pos.coords.latitude.toFixed(6)},${pos.coords.longitude.toFixed(6)}`;
                         
-                        // Check accuracy (only accept points under 20m error)
-                        if (pos.coords.accuracy < 20) {
+                        // Only record if accuracy is high (< 30m)
+                        if (pos.coords.accuracy < 30) {
                             if (breadcrumbs[breadcrumbs.length - 1] !== pt) {
                                 breadcrumbs.push(pt);
-                                console.log("Recorded movement: " + pt);
                             }
                         }
-                    } else {
-                        // Automatically stop watching GPS after 8:00am
-                        stopTracking();
                     }
-                }, null, { enableHighAccuracy: true, maximumAge: 0, timeout: 5000 });
+                }, 
+                (err) => console.warn("GPS Signal Lost: ", err), 
+                { 
+                    enableHighAccuracy: true, 
+                    maximumAge: 0, 
+                    timeout: 5000 
+                });
             }
         }
 
-        function stopTracking() {
-            if (gpsWatchId) navigator.geolocation.clearWatch(gpsWatchId);
-            gpsWatchId = null;
-        }
-
-        // --- 2. SENDING DATA TO GOOGLE ---
+        // --- 2. DATA SYNC (Logs Path Since Login) ---
         async function syncToSheet(tagText, action) {
-            // This URL includes every coordinate gathered since they logged in
             let mapLink = "N/A";
+            // For both START and NFC logs, we provide the path gathered so far
             if (breadcrumbs.length > 0) {
                 mapLink = "https://www.google.com/maps/dir/" + breadcrumbs.join("/");
             }
 
             const payload = { 
                 tagText: tagText, 
-                name: document.getElementById('userName').value, 
+                name: nameInput.value, 
                 action: action, 
                 location: mapLink,
                 timestamp: new Date().toISOString() 
@@ -87,7 +89,7 @@
             fetch(WEB_APP_URL, { method: 'POST', mode: 'no-cors', body: JSON.stringify(payload) });
         }
 
-        // --- 3. NFC SCANNER ---
+        // --- 3. NFC MULTI-SCAN LOGIC ---
         async function startNFC() {
             if ("NDEFReader" in window) {
                 const ndef = new NDEFReader();
@@ -102,11 +104,25 @@
                     }
                     const currentId = chipText || serialNumber;
 
-                    // Toggle colors and sync
-                    document.body.classList.toggle('amber');
-                    document.getElementById('status').innerText = "Logged: " + currentId;
-                    
-                    syncToSheet(currentId, "SCAN");
+                    if (!activeTag) {
+                        // CLOCK IN AT LOCATION
+                        activeTag = currentId;
+                        body.classList.add('amber');
+                        statusDisplay.innerText = "Location Active";
+                        subStatus.innerText = "Logged at: " + currentId;
+                        syncToSheet(currentId, "IN");
+                    } else if (activeTag === currentId) {
+                        // CLOCK OUT FROM LOCATION
+                        syncToSheet(currentId, "OUT");
+                        activeTag = null;
+                        body.classList.remove('amber');
+                        statusDisplay.innerText = "Location Cleared";
+                        subStatus.innerText = "Ready for next Location";
+                        setTimeout(() => {
+                            statusDisplay.innerText = "Shift in Progress";
+                            subStatus.innerText = "Scan NFC to log movement";
+                        }, 2500);
+                    }
 
                     isProcessing = true;
                     setTimeout(() => isProcessing = false, 3000);
@@ -114,21 +130,30 @@
             }
         }
 
-        // --- 4. START BUTTON ---
+        // --- 4. INITIALIZE SHIFT (Button Click) ---
         document.getElementById('startBtn').onclick = async () => { 
-            const name = document.getElementById('userName').value.trim();
-            if(!name) return alert("Please enter your name.");
+            const name = nameInput.value.trim();
+            if(!name) return alert("Please enter your name to start the shift.");
             
-            document.getElementById('input-container').style.display = 'none';
-            document.getElementById('status').innerText = "Shift Active";
-            document.getElementById('sub-status').innerText = "Tracking path... scan NFC to log points.";
+            inputContainer.style.display = 'none';
+            statusDisplay.innerText = "Starting Shift...";
             
-            startGlobalTracking(); // GPS STARTS HERE
+            // A. Start GPS Tracking Immediately
+            startGlobalTracking();
             
+            // B. Send "SHIFT START" Timestamp to Google Sheets
+            await syncToSheet("SHIFT START", "START");
+            
+            // C. Start NFC listener & WakeLock
             try { 
                 await startNFC(); 
                 if ('wakeLock' in navigator) await navigator.wakeLock.request('screen');
-            } catch (e) { alert("NFC Error: Use Chrome/Android"); }
+            } catch (e) { 
+                console.warn("NFC/WakeLock Error: Ensure HTTPS and Android/Chrome."); 
+            }
+
+            statusDisplay.innerText = "Shift Started: " + name;
+            subStatus.innerText = "Scan NFC to log movement";
         };
     </script>
 </body>
